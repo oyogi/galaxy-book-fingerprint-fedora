@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yogi <269073539+oyogi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:20:10 -0300
+Subject: [PATCH] fp-device: Finish a close requested while suspended after the
+ resume
+
+A client whose operation is cancelled by a suspend releases the device at
+once, and a client that vanishes has its device closed. Both ended in
+FP_DEVICE_ERROR_BUSY while the device counted as suspended, and fprintd
+drops its session either way: the device stayed open with nobody left to
+close it, and every later claim failed until fprintd exited. A device that
+was removed during the sleep was never closed nor dropped either.
+
+Keep the close and run it when the device resumes, or right away when the
+resume finds that the device is gone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ libfprint/fp-device-private.h |  2 ++
+ libfprint/fp-device.c         | 45 +++++++++++++++++++++----
+ tests/test-fpi-device.c       | 63 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 104 insertions(+), 6 deletions(-)
+
+diff --git a/libfprint/fp-device-private.h b/libfprint/fp-device-private.h
+index 1c3702fa..41b5b5f9 100644
+--- a/libfprint/fp-device-private.h
++++ b/libfprint/fp-device-private.h
+@@ -90,6 +90,8 @@ typedef struct
+   /* Suspend/resume tasks */
+   GTask  *suspend_resume_task;
+   GError *suspend_error;
++  /* a close requested while suspended, run after the resume */
++  GTask  *suspended_close_task;
+ 
+   /* Device temperature model information and state */
+   GSource      *temp_timeout;
+diff --git a/libfprint/fp-device.c b/libfprint/fp-device.c
+index 115063d5..cef83f98 100644
+--- a/libfprint/fp-device.c
++++ b/libfprint/fp-device.c
+@@ -891,6 +891,27 @@ fp_device_open_finish (FpDevice     *device,
+   return g_task_propagate_boolean (G_TASK (result), error);
+ }
+ 
++static void
++start_close (FpDevice *device, GTask *task)
++{
++  FpDevicePrivate *priv = fp_device_get_instance_private (device);
++
++  priv->current_action = FPI_DEVICE_ACTION_CLOSE;
++  priv->current_task = task;
++  setup_task_cancellable (device);
++
++  FP_DEVICE_GET_CLASS (device)->close (device);
++}
++
++static void
++run_suspended_close (FpDevice *device)
++{
++  FpDevicePrivate *priv = fp_device_get_instance_private (device);
++
++  if (priv->suspended_close_task)
++    start_close (device, g_steal_pointer (&priv->suspended_close_task));
++}
++
+ /**
+  * fp_device_close:
+  * @device: a #FpDevice
+@@ -922,18 +943,21 @@ fp_device_close (FpDevice           *device,
+       return;
+     }
+ 
+-  if (priv->current_task || priv->is_suspended)
++  if (priv->current_task || priv->suspended_close_task)
+     {
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+       return;
+     }
+ 
+-  priv->current_action = FPI_DEVICE_ACTION_CLOSE;
+-  priv->current_task = g_steal_pointer (&task);
+-  setup_task_cancellable (device);
++  /* failing here would leave the device open with nobody left to close it */
++  if (priv->is_suspended)
++    {
++      priv->suspended_close_task = g_steal_pointer (&task);
++      return;
++    }
+ 
+-  FP_DEVICE_GET_CLASS (device)->close (device);
++  start_close (device, g_steal_pointer (&task));
+ }
+ 
+ /**
+@@ -976,7 +1000,8 @@ fp_device_close_finish (FpDevice     *device,
+  * code of #FP_DEVICE_ERROR_BUSY before the suspend async routine finishes.
+  *
+  * Any operation started while the device is suspended will fail with
+- * #FP_DEVICE_ERROR_BUSY, this includes calls to open or close the device.
++ * #FP_DEVICE_ERROR_BUSY, this includes calls to open the device. A call to
++ * close the device finishes after the device was resumed.
+  */
+ void
+ fp_device_suspend (FpDevice           *device,
+@@ -1063,11 +1088,19 @@ fp_device_resume (FpDevice           *device,
+ 
+   if (priv->is_removed)
+     {
++      /* nothing to resume, but the device can still be closed */
++      priv->is_suspended = FALSE;
+       g_task_return_error (task,
+                            fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
++      run_suspended_close (device);
+       return;
+     }
+ 
++  g_signal_connect_object (task,
++                           "notify::completed",
++                           G_CALLBACK (run_suspended_close),
++                           device,
++                           G_CONNECT_SWAPPED);
+   priv->suspend_resume_task = g_steal_pointer (&task);
+ 
+   fpi_device_resume (device);
+diff --git a/tests/test-fpi-device.c b/tests/test-fpi-device.c
+index 165532d7..32a9bad0 100644
+--- a/tests/test-fpi-device.c
++++ b/tests/test-fpi-device.c
+@@ -2834,6 +2834,67 @@ test_driver_identify_suspend_while_idle (void)
+   g_assert_no_error (error);
+ }
+ 
++static void
++on_suspended_close_done (FpDevice *device, GAsyncResult *res, gpointer user_data)
++{
++  gboolean *called = user_data;
++
++  g_autoptr(GError) error = NULL;
++
++  fp_device_close_finish (device, res, &error);
++  if (error)
++    g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
++  *called = TRUE;
++}
++
++static void
++test_driver_close_while_suspended (gconstpointer data)
++{
++  gboolean removed = GPOINTER_TO_INT (data);
++
++  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
++  g_autoptr(FpDevice) device = NULL;
++  g_autoptr(GError) error = NULL;
++  gboolean closed = FALSE;
++  FpiDeviceFake *fake_dev;
++
++  device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
++  fake_dev = FPI_DEVICE_FAKE (device);
++
++  g_assert_true (fp_device_open_sync (device, NULL, NULL));
++  g_assert_true (fp_device_suspend_sync (device, NULL, NULL));
++
++  /* the close waits and a second one is refused */
++  fake_dev->last_called_function = NULL;
++  fp_device_close (device, NULL, (GAsyncReadyCallback) on_suspended_close_done, &closed);
++  g_assert_false (fp_device_close_sync (device, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
++  g_clear_error (&error);
++  while (g_main_context_iteration (NULL, FALSE))
++    continue;
++  g_assert_false (closed);
++  g_assert_true (fp_device_is_open (device));
++  g_assert_null (fake_dev->last_called_function);
++
++  if (removed)
++    {
++      fpi_device_remove (device);
++      g_assert_false (fp_device_resume_sync (device, NULL, &error));
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
++    }
++  else
++    {
++      g_assert_true (fp_device_resume_sync (device, NULL, &error));
++      g_assert_no_error (error);
++    }
++
++  while (g_main_context_iteration (NULL, FALSE))
++    continue;
++  g_assert_true (closed);
++  g_assert_false (fp_device_is_open (device));
++  g_assert (fake_dev->last_called_function == dev_class->close);
++}
++
+ static void
+ test_driver_identify_warmup_cooldown (void)
+ {
+@@ -4155,6 +4216,8 @@ main (int argc, char *argv[])
+   g_test_add_func ("/driver/identify/suspend_succeeds", test_driver_identify_suspend_succeeds);
+   g_test_add_func ("/driver/identify/suspend_busy_error", test_driver_identify_suspend_busy_error);
+   g_test_add_func ("/driver/identify/suspend_while_idle", test_driver_identify_suspend_while_idle);
++  g_test_add_data_func ("/driver/close/while_suspended", GINT_TO_POINTER (FALSE), test_driver_close_while_suspended);
++  g_test_add_data_func ("/driver/close/while_suspended_and_removed", GINT_TO_POINTER (TRUE), test_driver_close_while_suspended);
+ 
+   g_test_add_func ("/driver/identify/warmup_cooldown", test_driver_identify_warmup_cooldown);
+ 
