@@ -46,7 +46,7 @@ No KDE Plasma, o segundo passo fica em **Configurações do Sistema → Usuário
 Bloqueie a tela, aperte uma tecla qualquer e encoste o dedo no leitor.
 
 No GNOME, dá para dispensar a tecla e desbloquear com a tela apagada usando o
-[Fingerprint Unlock](https://github.com/oyogi/fingerprint-unlock/blob/main/README.pt-BR.md),
+[Screen-Off Fingerprint](https://github.com/oyogi/screen-off-fingerprint/blob/main/README.pt-BR.md),
 um programa à parte e opcional.
 
 O dedo também vale quando um programa ou o `sudo` pedir sua senha, e a senha continua
