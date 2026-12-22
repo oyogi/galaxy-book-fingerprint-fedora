@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: The driver itself
+    url: https://github.com/kpagnussat/canvasbio-cb2000/issues
+    about: How the driver reads and compares fingers
