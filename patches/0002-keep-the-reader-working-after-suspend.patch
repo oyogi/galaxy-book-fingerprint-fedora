@@ -1,0 +1,551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Yogi <269073539+oyogi@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:20:10 -0300
+Subject: [PATCH] canvasbio_cb2000: Keep the action open across a system
+ suspend
+
+Without suspend and resume entry points libfprint cancels the running
+action when the system goes to sleep. The client then releases the device
+while it still counts as suspended, fp_device_close() refuses with BUSY,
+and fprintd keeps the reader open: every later claim fails with "The
+device has already been opened" until fprintd exits.
+
+Stop the cycle at once instead, put the sensor to idle and start a new
+cycle, from a USB reset, on resume. An enrollment keeps the touches it
+has. The transfers of a cycle get their own cancellable for this, and the
+idle command a short timeout, so a sensor that does not answer holds the
+sleep up for a second at most.
+
+libfprint enables USB wakeup for a device that sleeps with an open action,
+and this sensor announces it. Turn it off again: an idle sensor watches no
+finger and could only wake a closed laptop for nothing.
+
+Some sleeps reach no driver: fprintd may be starting, or the device may be
+open with no action, or being opened. The sensor can lose its registers in
+the meantime and then never reports a finger. Compare CLOCK_BOOTTIME with
+the monotonic clock and start over from a USB reset after such a sleep.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../canvasbio_cb2000/canvasbio_cb2000.c       | 228 ++++++++++++++++--
+ .../drivers/canvasbio_cb2000/cb2000_device.h  |  16 ++
+ .../canvasbio_cb2000/cb2000_protocol.c        |  34 ++-
+ 3 files changed, 254 insertions(+), 24 deletions(-)
+
+diff --git a/libfprint/drivers/canvasbio_cb2000/canvasbio_cb2000.c b/libfprint/drivers/canvasbio_cb2000/canvasbio_cb2000.c
+index 91b2de74..78e2b286 100644
+--- a/libfprint/drivers/canvasbio_cb2000/canvasbio_cb2000.c
++++ b/libfprint/drivers/canvasbio_cb2000/canvasbio_cb2000.c
+@@ -50,8 +50,10 @@
+ #define FP_COMPONENT "canvasbio_cb2000"
+ #include "cb2000_device.h"
+ #include "cb2000_print.h"
++#include "fp-device-private.h"
+ #include <string.h>
+ #include <math.h>
++#include <time.h>
+ #include <gio/gio.h>
+ 
+ G_DEFINE_TYPE (FpiDeviceCanvasbioCb2000, fpi_device_canvasbio_cb2000, FP_TYPE_DEVICE)
+@@ -62,6 +64,7 @@ static GError *cb2000_cancelled_error_new (void);
+ static void complete_deactivation (FpDevice *dev);
+ static void start_new_cycle (FpDevice *dev);
+ static void dev_cancel (FpDevice *device);
++static void park_for_suspend (FpDevice *dev);
+ 
+ static GError *
+ cb2000_cancelled_error_new (void)
+@@ -71,6 +74,35 @@ cb2000_cancelled_error_new (void)
+                               "Operation cancelled");
+ }
+ 
++/* only CLOCK_BOOTTIME counts the time asleep */
++static gint64
++cb2000_time_asleep (void)
++{
++#ifdef CLOCK_BOOTTIME
++  struct timespec now;
++
++  if (clock_gettime (CLOCK_BOOTTIME, &now) == 0)
++    return (gint64) now.tv_sec * G_USEC_PER_SEC + now.tv_nsec / 1000 -
++           g_get_monotonic_time ();
++#endif
++  return 0;
++}
++
++static gboolean
++cb2000_slept (FpiDeviceCanvasbioCb2000 *self)
++{
++  return cb2000_time_asleep () - self->asleep_us > CB2000_SLEEP_MIN_US;
++}
++
++static gboolean
++cb2000_must_stop (FpiDeviceCanvasbioCb2000 *self, FpDevice *dev)
++{
++  return self->deactivating || self->deactivation_in_progress ||
++         self->suspend_state != SUSPEND_NONE ||
++         fpi_device_action_is_cancelled (dev) ||
++         cb2000_slept (self);
++}
++
+ /*
+  * Idle release (the Windows driver's CommanderThread): when no capture starts
+  * within 2 s of the last one, the Windows driver sets pin 1 low and marks the
+@@ -600,8 +632,7 @@ poll_finger_result_cb (FpiUsbTransfer *transfer,
+   FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
+   gint64 now_us = g_get_monotonic_time ();
+ 
+-  if (self->deactivating || self->deactivation_in_progress ||
+-      fpi_device_action_is_cancelled (dev))
++  if (cb2000_must_stop (self, dev))
+     {
+       /* The cancel usually completes the transfer with CANCELLED; that
+        * error is ours to free before reporting our own. */
+@@ -657,8 +688,7 @@ poll_finger_run_state (FpiSsm *ssm, FpDevice *dev)
+ {
+   FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
+ 
+-  if (self->deactivating || self->deactivation_in_progress ||
+-      fpi_device_action_is_cancelled (dev))
++  if (cb2000_must_stop (self, dev))
+     {
+       fpi_ssm_mark_failed (ssm, cb2000_cancelled_error_new ());
+       return;
+@@ -715,13 +745,6 @@ poll_finger_run_state (FpiSsm *ssm, FpDevice *dev)
+ static void lift_run_state (FpiSsm   *ssm,
+                             FpDevice *dev);
+ 
+-static gboolean
+-lift_cancelled (FpiDeviceCanvasbioCb2000 *self, FpDevice *dev)
+-{
+-  return self->deactivating || self->deactivation_in_progress ||
+-         fpi_device_action_is_cancelled (dev);
+-}
+-
+ /* GPIO 7 reply: byte 1 is the pin level. A short reply is treated as high,
+  * so the interrupt status read decides. */
+ static void
+@@ -732,7 +755,7 @@ lift_read_pin_cb (FpiUsbTransfer *transfer,
+ {
+   FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
+ 
+-  if (lift_cancelled (self, dev))
++  if (cb2000_must_stop (self, dev))
+     {
+       g_clear_error (&error);
+       fpi_ssm_mark_failed (transfer->ssm, cb2000_cancelled_error_new ());
+@@ -770,7 +793,7 @@ lift_run_state (FpiSsm *ssm, FpDevice *dev)
+    * repeat it and only the outcome is logged. */
+   gboolean quiet = self->lift_rounds > 1;
+ 
+-  if (lift_cancelled (self, dev))
++  if (cb2000_must_stop (self, dev))
+     {
+       fpi_ssm_mark_failed (ssm, cb2000_cancelled_error_new ());
+       return;
+@@ -865,7 +888,7 @@ cycle_run_state (FpiSsm *ssm, FpDevice *dev)
+ 
+   /* Stop at every state entry once the action is cancelled; the failure
+    * reaches cycle_complete, which ends the action. */
+-  if (self->deactivating || fpi_device_action_is_cancelled (dev))
++  if (cb2000_must_stop (self, dev))
+     {
+       fpi_ssm_mark_failed (ssm, cb2000_cancelled_error_new ());
+       return;
+@@ -1243,7 +1266,7 @@ cycle_run_state (FpiSsm *ssm, FpDevice *dev)
+  * otherwise the action's result is reported, or the next cycle starts.
+  */
+ static void
+-cycle_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
++cycle_finish (FpDevice *dev, GError *error)
+ {
+   FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
+ 
+@@ -1459,6 +1482,42 @@ cycle_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
+   start_new_cycle (dev);
+ }
+ 
++static void
++cycle_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++  const gboolean stopped = error && !self->deactivating &&
++                           !fpi_device_action_is_cancelled (dev);
++
++  g_clear_object (&self->cycle_cancellable);
++
++  if (stopped && self->suspend_state == SUSPEND_REQUESTED)
++    {
++      fp_dbg ("Cycle stopped for the suspend: %s", error->message);
++      g_error_free (error);
++      park_for_suspend (dev);
++      return;
++    }
++
++  /* a sleep nobody announced is not a sensor error, so no recovery is counted */
++  if (stopped && cb2000_slept (self))
++    {
++      fp_dbg ("The system slept during the cycle (%s) - starting over", error->message);
++      g_error_free (error);
++      start_new_cycle (dev);
++      return;
++    }
++
++  cycle_finish (dev, error);
++
++  /* the action ended first: with this error libfprint finishes the suspend */
++  if (self->suspend_state == SUSPEND_REQUESTED && !self->cycle_cancellable)
++    {
++      self->suspend_state = SUSPEND_NONE;
++      fpi_device_suspend_complete (dev, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
++    }
++}
++
+ /* Starts a new master cycle, unless a cancel is in progress. */
+ static void
+ start_new_cycle (FpDevice *dev)
+@@ -1470,6 +1529,12 @@ start_new_cycle (FpDevice *dev)
+   if (self->deactivating)
+     return;
+ 
++  /* the sensor may have lost power */
++  if (cb2000_slept (self))
++    self->usb_reset_pending = TRUE;
++  self->asleep_us = cb2000_time_asleep ();
++
++  self->cycle_cancellable = g_cancellable_new ();
+   cycle = fpi_ssm_new (dev, cycle_run_state, CYCLE_NUM_STATES);
+   fpi_ssm_start (cycle, cycle_complete);
+ }
+@@ -1506,6 +1571,8 @@ dev_open (FpDevice *device)
+   self->image_buffer = g_malloc0 (CB2000_IMG_SIZE);
+   self->deactivating = FALSE;
+   self->deactivation_in_progress = FALSE;
++  g_clear_object (&self->cycle_cancellable);
++  self->suspend_state = SUSPEND_NONE;
+   self->image_offset = 0;
+   self->chunks_read = 0;
+   self->poll_total_count = 0;
+@@ -1586,6 +1653,7 @@ dev_action_common_init (FpiDeviceCanvasbioCb2000 *self)
+ {
+   self->deactivating = FALSE;
+   self->deactivation_in_progress = FALSE;
++  self->suspend_state = SUSPEND_NONE;
+   /* The sensor stays initialized across actions, as on Windows; only the
+   * idle release, a cancel, the open and a recovery ask for a new one. */
+   cb2000_idle_timer_stop (self);
+@@ -1657,6 +1725,18 @@ dev_capture (FpDevice *device)
+   start_new_cycle (device);
+ }
+ 
++static void
++end_parked (FpDevice *dev, GError *error)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++
++  self->suspend_state = SUSPEND_NONE;
++  self->deactivating = FALSE;
++  if (fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL)
++    cb2000_enroll_discard (self);
++  fpi_device_action_error (dev, error);
++}
++
+ static void
+ dev_cancel (FpDevice *device)
+ {
+@@ -1667,12 +1747,19 @@ dev_cancel (FpDevice *device)
+ 
+   fp_dbg ("Cancelling ongoing CanvasBio CB2000 action");
+ 
+-  /* In-flight transfers use the action's cancellable and fail on their own;
++  if (self->suspend_state == SUSPEND_PARKED)
++    {
++      end_parked (device, cb2000_cancelled_error_new ());
++      return;
++    }
++
++  /* In-flight transfers use the cycle's cancellable and fail on their own;
+    * the poll timer sees the flag when it fires (every CB2000_POLL_INTERVAL);
+    * a pause inside a sequence ends in a transfer, which fails cancelled.
+    * Either way the cycle ends in cycle_complete, which finishes the action
+    * once the sensor is back to idle. */
+   self->deactivating = TRUE;
++  g_cancellable_cancel (self->cycle_cancellable);
+ }
+ 
+ /*
+@@ -1728,10 +1815,112 @@ complete_deactivation (FpDevice *dev)
+                                  G_USB_DEVICE_REQUEST_TYPE_VENDOR,
+                                  G_USB_DEVICE_RECIPIENT_DEVICE,
+                                  GPIO_SET, 0x0001, 0, 0);
+-  fpi_usb_transfer_submit (transfer, CB2000_TIMEOUT, NULL,
++  fpi_usb_transfer_submit (transfer, CB2000_IDLE_TIMEOUT, NULL,
+                            deactivate_ctrl_cb, NULL);
+ }
+ 
++/* a suspend stops the cycle but keeps the action open, and the resume starts a
++ * new cycle from a usb reset */
++static void
++park_done_cb (FpiUsbTransfer *transfer,
++              FpDevice       *dev,
++              gpointer        user_data,
++              GError         *error)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++  gboolean removed = FALSE;
++
++  if (error)
++    {
++      fp_dbg ("Suspend, pin 1 low: %s", error->message);
++      g_error_free (error);
++    }
++
++  self->suspend_state = SUSPEND_PARKED;
++  fpi_device_suspend_complete (dev, NULL);
++
++  g_object_get (dev, "removed", &removed, NULL);
++  if (self->deactivating)
++    end_parked (dev, cb2000_cancelled_error_new ());
++  else if (removed)
++    end_parked (dev, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
++
++  /* libfprint lets the open action wake the system, but an idle sensor could
++   * only wake a closed laptop for nothing */
++  if (!removed)
++    fpi_device_configure_wakeup (dev, FALSE);
++}
++
++static void
++park_for_suspend (FpDevice *dev)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++  FpiUsbTransfer *transfer;
++
++  self->suspend_state = SUSPEND_PARKING;
++  self->initial_activation_done = FALSE;
++  self->usb_reset_pending = TRUE;
++  fpi_device_report_finger_status_changes (dev,
++                                           FP_FINGER_STATUS_NONE,
++                                           FP_FINGER_STATUS_NEEDED |
++                                           FP_FINGER_STATUS_PRESENT);
++
++  transfer = fpi_usb_transfer_new (dev);
++  fpi_usb_transfer_fill_control (transfer,
++                                 G_USB_DEVICE_DIRECTION_HOST_TO_DEVICE,
++                                 G_USB_DEVICE_REQUEST_TYPE_VENDOR,
++                                 G_USB_DEVICE_RECIPIENT_DEVICE,
++                                 GPIO_SET, 0x0001, 0, 0);
++  fpi_usb_transfer_submit (transfer, CB2000_IDLE_TIMEOUT, NULL,
++                           park_done_cb, NULL);
++}
++
++/* libfprint never resumes a removed device, so its action has to end here */
++static void
++parked_removed_cb (FpDevice   *dev,
++                   GParamSpec *pspec,
++                   gpointer    user_data)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++
++  if (self->suspend_state == SUSPEND_PARKED)
++    end_parked (dev, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
++}
++
++static void
++dev_suspend (FpDevice *device)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (device);
++
++  /* already ending: this error makes libfprint wait for it */
++  if (!self->cycle_cancellable || self->deactivating)
++    {
++      fpi_device_suspend_complete (device, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
++      return;
++    }
++
++  fp_dbg ("Suspend: stopping the cycle, the action stays open");
++  self->suspend_state = SUSPEND_REQUESTED;
++  g_cancellable_cancel (self->cycle_cancellable);
++}
++
++static void
++dev_resume (FpDevice *device)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (device);
++
++  fpi_device_resume_complete (device, NULL);
++
++  if (self->suspend_state != SUSPEND_PARKED)
++    return;
++
++  fp_dbg ("Resume: starting over");
++  self->suspend_state = SUSPEND_NONE;
++  self->recovery_count = 0;
++  self->detect_rearm = FALSE;
++  start_new_cycle (device);
++}
++
+ /* Driver registration */
+ 
+ static const FpIdEntry id_table[] = {
+@@ -1746,6 +1935,8 @@ fpi_device_canvasbio_cb2000_init (FpiDeviceCanvasbioCb2000 *self)
+    * does not wait for a lift. fprintd keeps the object across its
+    * open/close cycles, as the Windows service keeps its unit active. */
+   self->lift_skip = TRUE;
++
++  g_signal_connect (self, "notify::removed", G_CALLBACK (parked_removed_cb), NULL);
+ }
+ 
+ static void
+@@ -1757,6 +1948,7 @@ fpi_device_canvasbio_cb2000_finalize (GObject *object)
+    * finalized without it, and the callback would then run on freed
+    * memory. */
+   cb2000_idle_timer_stop (self);
++  g_clear_object (&self->cycle_cancellable);
+   g_clear_object (&self->last_match);
+   g_clear_object (&self->identify_match);
+   cb2000_engine_enrollment_clear (&self->enrollment);
+@@ -1787,6 +1979,8 @@ fpi_device_canvasbio_cb2000_class_init (FpiDeviceCanvasbioCb2000Class *klass)
+   dev_class->identify = dev_identify;
+   dev_class->capture = dev_capture;
+   dev_class->cancel  = dev_cancel;
++  dev_class->suspend = dev_suspend;
++  dev_class->resume  = dev_resume;
+   dev_class->nr_enroll_stages = CB2000_ENGINE_ENROLL_SAMPLES;
+ 
+   fpi_device_class_auto_initialize_features (dev_class);
+diff --git a/libfprint/drivers/canvasbio_cb2000/cb2000_device.h b/libfprint/drivers/canvasbio_cb2000/cb2000_device.h
+index fd349eca..d0b52360 100644
+--- a/libfprint/drivers/canvasbio_cb2000/cb2000_device.h
++++ b/libfprint/drivers/canvasbio_cb2000/cb2000_device.h
+@@ -26,6 +26,9 @@
+  * (docs/PROTOCOL.md "Session"). */
+ #define CB2000_IDLE_RELEASE_MS 2000
+ #define CB2000_MAX_RECOVERIES 3               /* consecutive failed cycles before giving up */
++#define CB2000_IDLE_TIMEOUT 1000              /* ms, logind waits 5 s for a suspend */
++/* less than this is only the gap between reading the two clocks */
++#define CB2000_SLEEP_MIN_US (G_USEC_PER_SEC / 2)
+ /* State machines: one master cycle SSM per touch; sub-SSMs run the
+  * initialization, the lift wait, the finger poll and the image read. */
+ 
+@@ -73,6 +76,13 @@ typedef enum {
+   LIFT_NUM,
+ } LiftState;
+ 
++typedef enum {
++  SUSPEND_NONE = 0,
++  SUSPEND_REQUESTED,         /* the cycle is stopping */
++  SUSPEND_PARKING,           /* the sensor is going idle */
++  SUSPEND_PARKED,            /* the action waits for the resume */
++} SuspendState;
++
+ struct _FpiDeviceCanvasbioCb2000
+ {
+   FpDevice parent;
+@@ -81,6 +91,12 @@ struct _FpiDeviceCanvasbioCb2000
+   gboolean deactivating;
+   gboolean deactivation_in_progress;
+ 
++  /* set while a cycle runs */
++  GCancellable *cycle_cancellable;
++
++  SuspendState suspend_state;
++  gint64 asleep_us;                    /* when the last cycle started */
++
+   /* Enrollment in progress: the engine's template buffer and counters. */
+   Cb2000EngineEnrollment enrollment;
+   FpiMatchResult         verify_result;
+diff --git a/libfprint/drivers/canvasbio_cb2000/cb2000_protocol.c b/libfprint/drivers/canvasbio_cb2000/cb2000_protocol.c
+index 7dc79b4f..493f44e7 100644
+--- a/libfprint/drivers/canvasbio_cb2000/cb2000_protocol.c
++++ b/libfprint/drivers/canvasbio_cb2000/cb2000_protocol.c
+@@ -34,6 +34,26 @@ typedef struct
+       fp_dbg (__VA_ARGS__);     \
+     } while (0)
+ 
++/* a suspend ends the cycle but not the action, and the close has no cycle */
++static GCancellable *
++transfer_cancellable (FpDevice *dev)
++{
++  FpiDeviceCanvasbioCb2000 *self = FPI_DEVICE_CANVASBIO_CB2000 (dev);
++
++  return self->cycle_cancellable ? self->cycle_cancellable :
++         fpi_device_get_cancellable (dev);
++}
++
++/* a cancel is how a cycle stops, not a failure */
++static void
++log_transfer_error (const char *what, const GError *error)
++{
++  if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++    fp_dbg ("%s: %s", what, error->message);
++  else
++    fp_warn ("%s: %s", what, error->message);
++}
++
+ /* Command sequence runner */
+ 
+ static void cmd_sequence_run (FpiSsm   *ssm,
+@@ -433,7 +453,7 @@ cmd_sequence_run (FpiSsm *ssm, FpDevice *dev)
+     }
+ 
+   fpi_usb_transfer_submit (transfer, CB2000_TIMEOUT,
+-                           fpi_device_get_cancellable (dev),
++                           transfer_cancellable (dev),
+                            cmd_transfer_cb, NULL);
+ }
+ 
+@@ -452,7 +472,7 @@ cmd_transfer_cb (FpiUsbTransfer *transfer,
+ 
+   if (error)
+     {
+-      fp_warn ("Command transfer failed: %s", error->message);
++      log_transfer_error ("Command transfer failed", error);
+       fpi_ssm_mark_failed (transfer->ssm, error);
+       return;
+     }
+@@ -492,7 +512,7 @@ cb2000_ctrl_in (FpDevice              *dev,
+                                  request, value, index, len);
+   transfer->ssm = ssm;
+   fpi_usb_transfer_submit (transfer, CB2000_TIMEOUT,
+-                           fpi_device_get_cancellable (dev),
++                           transfer_cancellable (dev),
+                            callback, user_data);
+ }
+ 
+@@ -509,7 +529,7 @@ cb2000_bulk_read (FpDevice              *dev,
+   fpi_usb_transfer_fill_bulk (transfer, CB2000_EP_IN, len);
+   transfer->ssm = ssm;
+   fpi_usb_transfer_submit (transfer, CB2000_TIMEOUT,
+-                           fpi_device_get_cancellable (dev),
++                           transfer_cancellable (dev),
+                            callback, user_data);
+ }
+ 
+@@ -530,7 +550,7 @@ cb2000_bulk_write (FpDevice              *dev,
+   transfer->ssm = ssm;
+   transfer->short_is_error = TRUE;
+   fpi_usb_transfer_submit (transfer, CB2000_TIMEOUT,
+-                           fpi_device_get_cancellable (dev),
++                           transfer_cancellable (dev),
+                            callback, user_data);
+ }
+ 
+@@ -583,7 +603,7 @@ image_chunk_cb (FpiUsbTransfer *transfer,
+ 
+   if (error)
+     {
+-      fp_warn ("Image chunk read error: %s", error->message);
++      log_transfer_error ("Image chunk read error", error);
+       fpi_ssm_mark_failed (transfer->ssm, error);
+       return;
+     }
+@@ -631,7 +651,7 @@ image_padding_cb (FpiUsbTransfer *transfer,
+ {
+   if (error)
+     {
+-      fp_warn ("Padding write error: %s", error->message);
++      log_transfer_error ("Padding write error", error);
+       fpi_ssm_mark_failed (transfer->ssm, error);
+       return;
+     }
