@@ -45,6 +45,10 @@ On KDE Plasma, the second step is in **System Settings → Users**.
 
 Lock the screen, press any key and touch the reader.
 
+On GNOME, you can skip the key and unlock with the screen off by adding
+[Fingerprint Unlock](https://github.com/oyogi/fingerprint-unlock), a separate and optional
+program.
+
 Your finger also works when an app or `sudo` asks for your password, and the password
 still works too:
 
