@@ -23,7 +23,7 @@ body:
         - label: Adding a finger
         - label: Unlocking the screen
         - label: Unlocking the screen after the laptop sleeps
-        - label: "`sudo` and other windows that ask for the password"
+        - label: sudo and other windows that ask for the password
   - type: textarea
     attributes:
       label: Anything else?
