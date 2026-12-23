@@ -35,6 +35,9 @@ leitor e este projeto não vai ajudar.
    curl -fsSL https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh | bash
    ```
 
+   Se o instalador avisar que não conseguiu reiniciar o `fprintd`, reinicie o computador
+   antes de continuar.
+
 2. Abra **Configurações → Sistema → Usuários → Autenticação por impressão digital** e
    cadastre seu dedo. Encoste no botão de ligar **sem apertar**, levante e repita até
    terminar.

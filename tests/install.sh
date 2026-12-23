@@ -31,8 +31,8 @@ expect() {
     echo "ok: $1"
 }
 not() { ! "$@"; }
-patched() { rpm -q libfprint | grep -q cb2000; }
-enabled() { authselect current | grep -q with-fingerprint; }
+patched() { rpm -q libfprint | grep cb2000 >/dev/null; }
+enabled() { authselect current | grep with-fingerprint >/dev/null; }
 
 if [[ $1 == none ]]; then
     expect "refuses a computer without the reader" not ./install.sh "$package"
@@ -43,15 +43,20 @@ fi
 dnf -y -q install authselect fprintd fprintd-pam sudo
 authselect select local --force >/dev/null
 
+# start with a different version locked, as on an upgrade
+dnf -q versionlock add libfprint
 ./install.sh "$package"
-expect "installs the driver over the package from fedora" patched
+expect "replaces the locked fedora package with the driver" patched
 expect "turns on the fingerprint login" enabled
 
 dnf -y -q distro-sync libfprint
 expect "a fedora update keeps the driver" patched
 
-./install.sh "$package"
+# the container has no running systemd to restart fprintd
+output=$(LC_ALL=C ./install.sh "$package" 2>&1) || { echo "$output" >&2; exit 1; }
 expect "running it again works" patched
+expect "explains when to restart" grep -q 'Restart the computer' <<<"$output"
+expect "does not invite enrollment yet" not grep -q 'Now add your finger' <<<"$output"
 
 # keep in step with the readme
 sudo dnf versionlock delete libfprint && sudo dnf distro-sync -y libfprint

@@ -36,6 +36,8 @@ different one and this will not help.
    curl -fsSL https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh | bash
    ```
 
+   If the installer says it could not restart `fprintd`, restart your computer first.
+
 2. Open **Settings → System → Users → Fingerprint Authentication** and add your finger.
    Rest it on the power button **without pressing**, lift it, and repeat until it is done.
 

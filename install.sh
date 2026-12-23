@@ -28,7 +28,7 @@ has_reader() {
 
 # in a function, so that a download cut short runs nothing
 main() {
-    local package=${1:-} fedora
+    local package=${1:-} fedora restart_failed=no
 
     if [[ -e /run/ostree-booted ]] || ! command -v dnf >/dev/null; then
         fail "This needs a Fedora that installs packages with dnf, such as Workstation or KDE." \
@@ -59,7 +59,7 @@ main() {
     sudo dnf -q versionlock delete libfprint >/dev/null 2>&1 || true
     sudo dnf -q versionlock add libfprint >/dev/null
     # fprintd may still be running with the old library
-    sudo systemctl try-restart fprintd 2>/dev/null || true
+    sudo systemctl try-restart fprintd 2>/dev/null || restart_failed=yes
 
     if ! sudo authselect enable-feature with-fingerprint >/dev/null; then
         fail "The driver is installed, but the fingerprint login could not be turned on." \
@@ -67,6 +67,11 @@ main() {
     fi
 
     echo
+    if [[ $restart_failed == yes ]]; then
+        say "The driver is installed, but fprintd could not be restarted. Restart the computer before adding a finger." \
+            "O driver foi instalado, mas não consegui reiniciar o fprintd. Reinicie o computador antes de cadastrar a digital." >&2
+        return
+    fi
     say "Done! Now add your finger in Settings, on the Users page." \
         "Pronto! Agora cadastre seu dedo nas Configurações, na página Usuários."
     say "The reader is the power button: rest your finger on it, without pressing." \
