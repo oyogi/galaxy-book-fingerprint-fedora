@@ -50,12 +50,15 @@ Bloqueie a tela, aperte uma tecla qualquer e encoste o dedo no leitor.
 
 No GNOME, dá para dispensar a tecla e desbloquear com a tela apagada usando o
 [Screen-Off Fingerprint](https://github.com/oyogi/screen-off-fingerprint/blob/main/README.pt-BR.md),
-um programa à parte e opcional.
+um programa à parte e opcional. Com ele, a digital pode funcionar sem que o ícone apareça
+na tela de bloqueio.
 
 O dedo também vale quando um programa ou o `sudo` pedir sua senha, e a senha continua
 funcionando:
 
-- Ao ligar o notebook, o primeiro login sempre pede a senha.
+- No [GNOME 51](https://github.com/GNOME/gdm/blob/51.0/NEWS#L9-L12), a tela de login
+  não oferece a digital ao ligar o notebook. Entre com a senha para começar a usar a
+  digital nos desbloqueios.
 - No `sudo`, aperte <kbd>Ctrl</kbd>+<kbd>C</kbd> para digitar a senha.
 - Nas outras janelas, o campo da senha aparece depois de 3 toques errados ou 30 segundos.
 
