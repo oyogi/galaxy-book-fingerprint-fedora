@@ -49,12 +49,15 @@ Lock the screen, press any key and touch the reader.
 
 On GNOME, you can skip the key and unlock with the screen off by adding
 [Screen-Off Fingerprint](https://github.com/oyogi/screen-off-fingerprint), a separate and
-optional program.
+optional program. With it, you can use your finger even if the lock screen shows no
+fingerprint icon.
 
 Your finger also works when an app or `sudo` asks for your password, and the password
 still works too:
 
-- When you turn the laptop on, the first login always asks for the password.
+- On [GNOME 51](https://github.com/GNOME/gdm/blob/51.0/NEWS#L9-L12), the login screen
+  does not offer a fingerprint when you turn the laptop on. Log in with your password
+  to start using your finger to unlock the screen.
 - In `sudo`, press <kbd>Ctrl</kbd>+<kbd>C</kbd> to type it.
 - In other windows, the password field shows up after 3 wrong touches or 30 seconds.
 
