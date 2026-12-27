@@ -4,10 +4,10 @@
 
 **Desbloqueie seu Samsung Galaxy Book com o dedo.**
 
-![Fedora 45](https://img.shields.io/badge/Fedora-45-51a2da?logo=fedora&logoColor=white)
-[![Versão](https://img.shields.io/github/v/release/oyogi/galaxy-book-fingerprint-fedora?color=1a5fb4&label=vers%C3%A3o)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
-[![CI](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml)
-[![Licença LGPL-2.1-or-later](https://img.shields.io/badge/licen%C3%A7a-LGPL--2.1--or--later-1a5fb4)](LICENSE)
+<a href="https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml"><img src="https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" align="middle"></a>
+`Fedora 45`
+[`Última versão`](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
+[`LGPL-2.1-or-later`](LICENSE)
 
 [Conferir o leitor](#veja-se-serve-no-seu-notebook) · [Instalar](#instalar) · [Remover](#remover) · [English](README.md)
 
