@@ -6,16 +6,17 @@
 
 ![Fedora 45](https://img.shields.io/badge/Fedora-45-51a2da?logo=fedora&logoColor=white)
 [![Release](https://img.shields.io/github/v/release/oyogi/galaxy-book-fingerprint-fedora?color=1a5fb4)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
-[![CI](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml)
+[![CI](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml)
 [![License LGPL-2.1-or-later](https://img.shields.io/badge/license-LGPL--2.1--or--later-1a5fb4)](LICENSE)
 
-[Português](README.pt-BR.md)
+[Check the reader](#check-your-laptop) · [Install](#install) · [Remove](#remove) · [Português](README.pt-BR.md)
 
 </div>
 
-The Galaxy Book2 360 and the Galaxy Book3 360 have a fingerprint reader in the power
-button that Fedora does not support yet. This installs the missing driver with one
-command.
+This package adds the driver for the CanvasBio CB2000 reader (`2df0:0003`) in
+the power button of the Galaxy Book2 360 and Book3 360. The [current release](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
+targets **Fedora 45 x86_64** with `dnf`, including Workstation and KDE.
+The installer does not support Atomic desktops.
 
 ## Check your laptop
 
@@ -30,13 +31,18 @@ different one and this will not help.
 
 ## Install
 
+The [release installer](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh) replaces Fedora’s `libfprint` library and locks its
+version. Review [how to verify the RPM](SECURITY.md) and [how to restore
+Fedora’s package](#remove) before you run it.
+
 1. In the Terminal, paste this and type your password when it asks:
 
    ```sh
    curl -fsSL https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh | bash
    ```
 
-   If the installer says it could not restart `fprintd`, restart your computer first.
+   If the installer warns about `fprintd` or Settings cannot find the reader,
+   restart the laptop and try again.
 
 2. Open **Settings → System → Users → Fingerprint Authentication** and add your finger.
    Rest it on the power button **without pressing**, lift it, and repeat until it is done.

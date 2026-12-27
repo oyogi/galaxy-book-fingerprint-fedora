@@ -6,15 +6,17 @@
 
 ![Fedora 45](https://img.shields.io/badge/Fedora-45-51a2da?logo=fedora&logoColor=white)
 [![Versão](https://img.shields.io/github/v/release/oyogi/galaxy-book-fingerprint-fedora?color=1a5fb4&label=vers%C3%A3o)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
-[![CI](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml)
+[![CI](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oyogi/galaxy-book-fingerprint-fedora/actions/workflows/ci.yml)
 [![Licença LGPL-2.1-or-later](https://img.shields.io/badge/licen%C3%A7a-LGPL--2.1--or--later-1a5fb4)](LICENSE)
 
-[English](README.md)
+[Conferir o leitor](#veja-se-serve-no-seu-notebook) · [Instalar](#instalar) · [Remover](#remover) · [English](README.md)
 
 </div>
 
-O Galaxy Book2 360 e o Galaxy Book3 360 têm um leitor de digital no botão de ligar que o
-Fedora ainda não reconhece. Este projeto instala o driver que falta com um comando só.
+O pacote inclui o driver do leitor CanvasBio CB2000 (`2df0:0003`) do botão
+de ligar do Galaxy Book2 360 e do Book3 360. A [versão disponível](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest)
+é para **Fedora 45 x86_64** com `dnf`, como Workstation ou KDE. O instalador
+não atende às edições Atomic.
 
 ## Veja se serve no seu notebook
 
@@ -29,14 +31,18 @@ leitor e este projeto não vai ajudar.
 
 ## Instalar
 
+O [instalador da versão publicada](https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh) substitui a biblioteca `libfprint` do Fedora e fixa
+a versão do pacote. Confira [como verificar o RPM](SECURITY.md) e [como voltar
+à versão do Fedora](#remover) antes de prosseguir.
+
 1. No Terminal, cole isto e digite sua senha quando ele pedir:
 
    ```sh
    curl -fsSL https://github.com/oyogi/galaxy-book-fingerprint-fedora/releases/latest/download/install.sh | bash
    ```
 
-   Se o instalador avisar que não conseguiu reiniciar o `fprintd`, reinicie o computador
-   antes de continuar.
+   Se o instalador avisar sobre o `fprintd` ou o leitor não aparecer nas configurações,
+   reinicie o notebook e tente de novo.
 
 2. Abra **Configurações → Sistema → Usuários → Autenticação por impressão digital** e
    cadastre seu dedo. Encoste no botão de ligar **sem apertar**, levante e repita até
